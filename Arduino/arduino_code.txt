@@ -1,0 +1,933 @@
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <TFT_eSPI.h>
+#include <WebServer.h>
+#include <time.h>
+#include <math.h>
+
+// =====================================
+// WIFI
+// =====================================
+
+const char* ssid = "SSID";
+const char* password = "PAROLA_WIFI";
+
+// =====================================
+// CURTEA DE ARGES
+// =====================================
+
+const char* weatherURL =
+  "https://api.open-meteo.com/v1/forecast"
+  "?latitude=45.13422&longitude=24.67409"
+  "&current=temperature_2m,relative_humidity_2m,"
+  "apparent_temperature,pressure_msl,wind_speed_10m,"
+  "wind_direction_10m,weather_code,cloud_cover,is_day,uv_index"
+  "&daily=sunrise,sunset"
+  "&timezone=Europe%2FBucharest";
+
+const char* airURL =
+  "https://air-quality-api.open-meteo.com/v1/air-quality"
+  "?latitude=45.13422&longitude=24.67409"
+  "&current=pm2_5,pm10,european_aqi"
+  "&timezone=Europe%2FBucharest";
+
+// =====================================
+// DISPLAY
+// =====================================
+
+TFT_eSPI tft = TFT_eSPI();
+WebServer server(80);
+
+uint16_t BG = 0x0863;
+uint16_t PANEL = 0x10A7;
+uint16_t CYAN = 0x07FF;
+uint16_t WHITE = 0xFFFF;
+uint16_t YELLOW = 0xFFE0;
+uint16_t BLUE = 0x5DDF;
+uint16_t GREEN = 0x07E0;
+uint16_t RED = 0xF800;
+uint16_t GREY = 0xBDF7;
+
+// =====================================
+// WEATHER STUDIO SETTINGS
+// =====================================
+
+int temperatureX = 8;
+int temperatureY = 30;
+
+int iconX = 143;
+int iconY = 55;
+
+unsigned long pageDuration = 10000;
+unsigned long animationInterval = 150;
+unsigned long slideDuration = 600;
+
+bool animationSun = true;
+bool animationClouds = true;
+bool animationRain = true;
+bool animationSnow = true;
+
+bool remoteConfigChanged = false;
+
+unsigned long lastReconnectAttempt = 0;
+
+// =====================================
+// WEATHER DATA
+// =====================================
+
+float temperatura = 0;
+float resimtita = 0;
+float presiune = 0;
+float vant = 0;
+float pm25 = 0;
+float pm10 = 0;
+float uv = 0;
+
+int umiditate = 0;
+int directieVant = 0;
+int codVreme = 0;
+int nori = 0;
+int aqi = 0;
+int ziua = 1;
+
+String oraRasarit = "--:--";
+String oraApus = "--:--";
+
+bool dateMeteoOK = false;
+bool dateAerOK = false;
+
+int pagina = 0;
+
+unsigned long ultimaActualizare = 0;
+unsigned long ultimaAnimatie = 0;
+unsigned long ultimaOra = 0;
+unsigned long ultimaPagina = 0;
+
+int cadru = 0;
+int pozitieNor = 0;
+
+// =====================================
+// DESCRIERE VREME
+// =====================================
+
+String descriereVreme() {
+  if (codVreme == 0) return ziua ? "Cer senin" : "Noapte senina";
+  if (codVreme <= 2) return "Partial innorat";
+  if (codVreme == 3) return "Innorat";
+  if (codVreme == 45 || codVreme == 48) return "Ceata";
+  if (codVreme <= 57) return "Burnita";
+  if (codVreme <= 67) return "Ploaie";
+  if (codVreme <= 77) return "Ninsoare";
+  if (codVreme <= 82) return "Averse";
+  if (codVreme <= 86) return "Ninsoare";
+  if (codVreme >= 95) return "Furtuna";
+  return "Vreme schimbatoare";
+}
+
+String directieCardinal(int grade) {
+  const char* directii[] = {
+    "N", "NE", "E", "SE", "S", "SV", "V", "NV"
+  };
+
+  return directii[((grade + 22) % 360) / 45];
+}
+
+String calitateAer() {
+  if (aqi <= 20) return "Excelent";
+  if (aqi <= 40) return "Bun";
+  if (aqi <= 60) return "Moderat";
+  if (aqi <= 80) return "Slab";
+  if (aqi <= 100) return "Foarte slab";
+  return "Extrem de slab";
+}
+
+uint16_t culoareAer() {
+  if (aqi <= 20) return GREEN;
+  if (aqi <= 40) return YELLOW;
+  if (aqi <= 60) return 0xFD20;
+  return RED;
+}
+
+// =====================================
+// WEATHER STUDIO - APPLY SETTINGS
+// =====================================
+
+void applyConfig(JsonDocument& doc) {
+
+  BG = doc["bg"] | BG;
+  CYAN = doc["border"] | CYAN;
+  WHITE = doc["text"] | WHITE;
+  YELLOW = doc["temperature"] | YELLOW;
+  GREEN = doc["accent"] | GREEN;
+
+  temperatureX = constrain(
+    doc["temperatureX"] | temperatureX, 0, 130
+  );
+
+  temperatureY = constrain(
+    doc["temperatureY"] | temperatureY, 25, 75
+  );
+
+  iconX = constrain(
+    doc["iconX"] | iconX, 120, 185
+  );
+
+  iconY = constrain(
+    doc["iconY"] | iconY, 35, 85
+  );
+
+  pageDuration = constrain(
+    doc["pageDuration"] | pageDuration,
+    2000UL, 60000UL
+  );
+
+  animationInterval = constrain(
+    doc["animationInterval"] | animationInterval,
+    50UL, 2000UL
+  );
+
+  slideDuration = constrain(
+    doc["slideDuration"] | slideDuration,
+    100UL, 3000UL
+  );
+
+  animationSun = doc["sun"] | animationSun;
+  animationClouds = doc["clouds"] | animationClouds;
+  animationRain = doc["rain"] | animationRain;
+  animationSnow = doc["snow"] | animationSnow;
+
+  remoteConfigChanged = true;
+
+  Serial.println("Weather Studio settings received!");
+}
+
+// =====================================
+// CONFIG JSON - COMMON
+// =====================================
+
+void addConfigToJson(JsonObject config) {
+
+  config["bg"] = BG;
+  config["border"] = CYAN;
+  config["text"] = WHITE;
+  config["temperature"] = YELLOW;
+  config["accent"] = GREEN;
+
+  config["temperatureX"] = temperatureX;
+  config["temperatureY"] = temperatureY;
+
+  config["iconX"] = iconX;
+  config["iconY"] = iconY;
+
+  config["pageDuration"] = pageDuration;
+  config["animationInterval"] = animationInterval;
+  config["slideDuration"] = slideDuration;
+
+  config["sun"] = animationSun;
+  config["clouds"] = animationClouds;
+  config["rain"] = animationRain;
+  config["snow"] = animationSnow;
+}
+
+// =====================================
+// GET /config
+// Trimite setarile grafice actuale
+// =====================================
+
+void handleConfigGet() {
+
+  JsonDocument doc;
+
+  JsonObject config = doc["config"].to<JsonObject>();
+
+  addConfigToJson(config);
+
+  String response;
+  serializeJson(doc, response);
+
+  server.send(200, "application/json", response);
+}
+
+// =====================================
+// POST /config
+// Primeste setarile din Python
+// =====================================
+
+void handleConfig() {
+
+  if (!server.hasArg("plain")) {
+    server.send(400, "text/plain", "Missing JSON");
+    return;
+  }
+
+  JsonDocument doc;
+
+  DeserializationError error =
+    deserializeJson(doc, server.arg("plain"));
+
+  if (error) {
+    server.send(400, "text/plain", "Invalid JSON");
+    return;
+  }
+
+  applyConfig(doc);
+
+  server.send(
+    200,
+    "application/json",
+    "{\"status\":\"ok\"}"
+  );
+}
+
+// =====================================
+// GET /status
+// =====================================
+
+void handleStatus() {
+
+  JsonDocument doc;
+
+  doc["connected"] = WiFi.status() == WL_CONNECTED;
+  doc["ip"] = WiFi.localIP().toString();
+  doc["temperature"] = temperatura;
+  doc["page"] = pagina;
+
+  String response;
+  serializeJson(doc, response);
+
+  server.send(200, "application/json", response);
+}
+
+// =====================================
+// GET /display
+// Trimite datele afisate si configuratia
+// =====================================
+
+void handleDisplay() {
+
+  JsonDocument doc;
+
+  doc["page"] = pagina;
+  doc["weatherDataOK"] = dateMeteoOK;
+  doc["airDataOK"] = dateAerOK;
+
+  JsonObject display = doc["display"].to<JsonObject>();
+
+  display["time"] = oraCurenta();
+
+  display["temperature"] = temperatura;
+  display["feelsLike"] = resimtita;
+
+  display["humidity"] = umiditate;
+  display["pressure"] = presiune;
+
+  display["wind"] = vant;
+  display["windDirection"] = directieCardinal(directieVant);
+
+  display["uv"] = uv;
+
+  display["pm25"] = pm25;
+  display["pm10"] = pm10;
+  display["aqi"] = aqi;
+
+  display["description"] = descriereVreme();
+  display["airQuality"] = calitateAer();
+
+  display["cloudCover"] = nori;
+  display["weatherCode"] = codVreme;
+  display["isDay"] = ziua;
+
+  display["sunrise"] = oraRasarit;
+  display["sunset"] = oraApus;
+
+  JsonObject config = doc["config"].to<JsonObject>();
+
+  addConfigToJson(config);
+
+  String response;
+  serializeJson(doc, response);
+
+  server.send(200, "application/json", response);
+}
+
+// =====================================
+// START SERVER
+// =====================================
+
+void startWeatherStudioServer() {
+
+  server.on("/status", HTTP_GET, handleStatus);
+
+  server.on("/display", HTTP_GET, handleDisplay);
+
+  server.on("/config", HTTP_GET, handleConfigGet);
+  server.on("/config", HTTP_POST, handleConfig);
+
+  server.begin();
+
+  Serial.println("Weather Studio server started");
+  Serial.print("ESP32 address: ");
+  Serial.println(WiFi.localIP());
+}
+
+// =====================================
+// USB CONFIGURATION
+// =====================================
+
+void readUSBConfig() {
+
+  static String input = "";
+
+  while (Serial.available()) {
+
+    char c = Serial.read();
+
+    if (c == '\n') {
+
+      JsonDocument doc;
+
+      DeserializationError error =
+        deserializeJson(doc, input);
+
+      if (!error) {
+        applyConfig(doc);
+        Serial.println("{\"status\":\"ok\"}");
+      } else {
+        Serial.println("{\"status\":\"error\"}");
+      }
+
+      input = "";
+
+    } else if (c != '\r') {
+
+      if (input.length() < 1500) {
+        input += c;
+      } else {
+        input = "";
+      }
+    }
+  }
+}
+
+// =====================================
+// HTTPS
+// =====================================
+
+bool cereDate(const char* url, JsonDocument& doc) {
+
+  if (WiFi.status() != WL_CONNECTED) {
+    return false;
+  }
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+  http.setTimeout(20000);
+
+  if (!http.begin(client, url)) {
+    Serial.println("Nu s-a putut porni HTTPS!");
+    return false;
+  }
+
+  int cod = http.GET();
+
+  if (cod != HTTP_CODE_OK) {
+    Serial.print("Eroare HTTP: ");
+    Serial.println(cod);
+    http.end();
+    return false;
+  }
+
+  DeserializationError eroare =
+    deserializeJson(doc, http.getString());
+
+  http.end();
+
+  if (eroare) {
+    Serial.print("Eroare JSON: ");
+    Serial.println(eroare.c_str());
+    return false;
+  }
+
+  return true;
+}
+
+// =====================================
+// PRELUARE VREME
+// =====================================
+
+bool actualizeazaVreme() {
+
+  JsonDocument doc;
+
+  if (!cereDate(weatherURL, doc)) return false;
+
+  JsonObject current = doc["current"];
+
+  if (current.isNull()) return false;
+
+  temperatura = current["temperature_2m"] | 0.0;
+  resimtita = current["apparent_temperature"] | 0.0;
+  umiditate = current["relative_humidity_2m"] | 0;
+  presiune = current["pressure_msl"] | 0.0;
+  vant = current["wind_speed_10m"] | 0.0;
+  directieVant = current["wind_direction_10m"] | 0;
+  codVreme = current["weather_code"] | 0;
+  nori = current["cloud_cover"] | 0;
+  uv = current["uv_index"] | 0.0;
+  ziua = current["is_day"] | 1;
+
+  JsonObject daily = doc["daily"];
+
+  if (!daily.isNull()) {
+
+    const char* rasarit = daily["sunrise"][0] | "";
+    const char* apus = daily["sunset"][0] | "";
+
+    if (strlen(rasarit) >= 16) {
+      oraRasarit = String(rasarit).substring(11, 16);
+    }
+
+    if (strlen(apus) >= 16) {
+      oraApus = String(apus).substring(11, 16);
+    }
+  }
+
+  dateMeteoOK = true;
+
+  Serial.println("Vreme actualizata!");
+
+  return true;
+}
+
+// =====================================
+// PRELUARE CALITATE AER
+// =====================================
+
+bool actualizeazaAer() {
+
+  JsonDocument doc;
+
+  if (!cereDate(airURL, doc)) return false;
+
+  JsonObject current = doc["current"];
+
+  if (current.isNull()) return false;
+
+  pm25 = current["pm2_5"] | 0.0;
+  pm10 = current["pm10"] | 0.0;
+  aqi = current["european_aqi"] | 0;
+
+  dateAerOK = true;
+
+  Serial.println("Calitate aer actualizata!");
+
+  return true;
+}
+
+// =====================================
+// CEAS
+// =====================================
+
+String oraCurenta() {
+
+  struct tm timp;
+
+  if (!getLocalTime(&timp, 5)) {
+    return "--:--";
+  }
+
+  char buffer[10];
+
+  strftime(buffer, sizeof(buffer), "%H:%M", &timp);
+
+  return String(buffer);
+}
+
+// =====================================
+// FUNDAL
+// =====================================
+
+void fundal() {
+
+  tft.fillScreen(BG);
+
+  tft.drawFastHLine(5, 25, 230, CYAN);
+  tft.drawFastHLine(5, 108, 230, CYAN);
+
+  tft.drawRoundRect(3, 2, 234, 130, 6, CYAN);
+}
+
+// =====================================
+// NOR
+// =====================================
+
+void deseneazaNor(int x, int y, uint16_t culoare) {
+
+  tft.fillCircle(x + 13, y + 10, 10, culoare);
+  tft.fillCircle(x + 27, y + 3, 13, culoare);
+  tft.fillCircle(x + 42, y + 10, 10, culoare);
+  tft.fillRoundRect(x + 9, y + 9, 38, 13, 6, culoare);
+}
+
+// =====================================
+// ANIMATIE METEO
+// =====================================
+
+void animatieVreme() {
+
+  int clearX = constrain(iconX - 10, 0, 140);
+  int clearY = constrain(iconY - 30, 25, 58);
+
+  tft.fillRect(clearX, clearY, 98, 76, BG);
+
+  int xNor = iconX + (pozitieNor % 35);
+  int yNor = iconY;
+
+  bool ploua =
+    (codVreme >= 51 && codVreme <= 67) ||
+    (codVreme >= 80 && codVreme <= 82) ||
+    codVreme >= 95;
+
+  bool ninge =
+    (codVreme >= 71 && codVreme <= 77) ||
+    (codVreme >= 85 && codVreme <= 86);
+
+  bool esteNoros =
+    codVreme == 2 || codVreme == 3 ||
+    codVreme == 45 || codVreme == 48 ||
+    ploua || ninge;
+
+  int sx = iconX + 41;
+  int sy = iconY - 6;
+
+  if (!ziua) {
+
+    if (animationSun) {
+      tft.fillCircle(sx, sy, 22, YELLOW);
+      tft.fillCircle(sx + 10, sy - 9, 20, BG);
+    }
+
+    tft.drawPixel(iconX + 8, iconY - 20, WHITE);
+    tft.drawPixel(iconX + 76, iconY - 13, WHITE);
+
+  } else if (codVreme <= 2) {
+
+    if (animationSun) {
+
+      for (int a = 0; a < 360; a += 45) {
+
+        float rad = a * 0.0174533;
+
+        int x1 = sx + cos(rad) * 25;
+        int y1 = sy + sin(rad) * 25;
+
+        int x2 = sx + cos(rad) * 32;
+        int y2 = sy + sin(rad) * 32;
+
+        tft.drawLine(x1, y1, x2, y2, YELLOW);
+      }
+
+      tft.fillCircle(sx, sy, 19, YELLOW);
+    }
+  }
+
+  if (esteNoros && animationClouds) {
+    deseneazaNor(xNor, yNor, WHITE);
+  }
+
+  if (ploua && animationRain) {
+
+    for (int i = 0; i < 5; i++) {
+
+      int x = iconX + 8 + i * 15;
+      int y = iconY + 26 + ((cadru * 5 + i * 9) % 19);
+
+      tft.drawLine(x, y, x - 3, y + 6, CYAN);
+    }
+  }
+
+  if (ninge && animationSnow) {
+
+    for (int i = 0; i < 6; i++) {
+
+      int x = iconX + 4 + i * 14;
+      int y = iconY + 25 + ((cadru * 3 + i * 7) % 20);
+
+      tft.fillCircle(x, y, 2, WHITE);
+    }
+  }
+}
+
+// =====================================
+// PAGINA 1 - VREMEA
+// =====================================
+
+void deseneazaPaginaVreme() {
+
+  fundal();
+
+  tft.setTextColor(CYAN, BG);
+  tft.drawString("CURTEA DE ARGES", 8, 7, 2);
+
+  tft.setTextColor(WHITE, BG);
+  tft.drawRightString(oraCurenta(), 228, 7, 2);
+
+  tft.setTextColor(YELLOW, BG);
+  tft.drawFloat(
+    temperatura, 1,
+    temperatureX, temperatureY, 7
+  );
+
+  tft.setTextColor(WHITE, BG);
+  tft.drawString(
+    "C",
+    temperatureX + 92,
+    temperatureY + 13,
+    4
+  );
+
+  tft.setTextColor(GREY, BG);
+  tft.drawString(
+    "Resimtita " + String(resimtita, 1) + " C",
+    8, 80, 2
+  );
+
+  tft.setTextColor(CYAN, BG);
+  tft.drawString(descriereVreme(), 8, 96, 1);
+
+  tft.setTextColor(WHITE, BG);
+  tft.drawString("PM2.5 " + String(pm25, 1), 8, 114, 2);
+
+  tft.setTextColor(culoareAer(), BG);
+  tft.drawString(calitateAer(), 112, 114, 2);
+
+  animatieVreme();
+}
+
+// =====================================
+// PAGINA 2 - AER SI ATMOSFERA
+// =====================================
+
+void deseneazaPaginaAer() {
+
+  fundal();
+
+  tft.setTextColor(CYAN, BG);
+  tft.drawString("AER SI ATMOSFERA", 8, 7, 2);
+
+  tft.setTextColor(WHITE, BG);
+  tft.drawRightString(oraCurenta(), 228, 7, 2);
+
+  tft.setTextColor(YELLOW, BG);
+  tft.drawString("PM2.5", 9, 32, 2);
+
+  tft.setTextColor(WHITE, BG);
+  tft.drawFloat(pm25, 1, 9, 49, 4);
+
+  tft.setTextColor(YELLOW, BG);
+  tft.drawString("PM10", 90, 32, 2);
+
+  tft.setTextColor(WHITE, BG);
+  tft.drawFloat(pm10, 1, 90, 49, 4);
+
+  tft.setTextColor(culoareAer(), BG);
+  tft.drawString("AQI " + String(aqi), 166, 35, 2);
+  tft.drawString(calitateAer(), 166, 55, 1);
+
+  tft.drawFastHLine(8, 77, 224, CYAN);
+
+  tft.setTextColor(WHITE, BG);
+
+  tft.drawString(
+    "Pres " + String(presiune, 0) + " hPa",
+    8, 83, 2
+  );
+
+  tft.drawString(
+    "Umid " + String(umiditate) + "%",
+    125, 83, 2
+  );
+
+  tft.drawString(
+    "Vant " + String(vant, 0) + " km/h",
+    8, 112, 2
+  );
+
+  tft.drawString(
+    directieCardinal(directieVant) + " UV " + String(uv, 1),
+    125, 112, 2
+  );
+}
+
+// =====================================
+// CEAS PE ECRAN
+// =====================================
+
+void actualizeazaOraEcran() {
+
+  tft.fillRect(165, 4, 65, 18, BG);
+
+  tft.setTextColor(WHITE, BG);
+  tft.drawRightString(oraCurenta(), 228, 7, 2);
+}
+
+// =====================================
+// SETUP
+// =====================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  tft.init();
+  tft.setRotation(1);
+  tft.fillScreen(BG);
+
+  tft.setTextColor(WHITE, BG);
+  tft.drawCentreString("METEO By DEXTER ", 120, 35, 2);
+  tft.drawCentreString("POWER UP....", 120, 65, 2);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+
+  int incercari = 0;
+
+  while (WiFi.status() != WL_CONNECTED && incercari < 30) {
+
+    delay(500);
+    incercari++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    Serial.println("WiFi conectat!");
+    Serial.println(WiFi.localIP());
+
+    configTzTime(
+      "EET-2EEST,M3.5.0/3,M10.5.0/4",
+      "pool.ntp.org",
+      "time.google.com"
+    );
+
+    startWeatherStudioServer();
+
+    tft.fillScreen(BG);
+    tft.setTextColor(YELLOW, BG);
+    tft.drawCentreString("Preluare date meteo...", 120, 55, 2);
+
+    actualizeazaVreme();
+    actualizeazaAer();
+
+  } else {
+
+    Serial.println("WiFi indisponibil!");
+    Serial.println("USB control ramane activ.");
+
+    tft.fillScreen(BG);
+    tft.setTextColor(RED, BG);
+    tft.drawCentreString("FARA WIFI - USB ACTIV", 120, 55, 2);
+  }
+
+  ultimaActualizare = millis();
+  ultimaPagina = millis();
+
+  if (dateMeteoOK) {
+    deseneazaPaginaVreme();
+  }
+}
+
+// =====================================
+// LOOP
+// =====================================
+
+void loop() {
+
+  if (WiFi.status() == WL_CONNECTED) {
+    server.handleClient();
+  }
+
+  readUSBConfig();
+
+  // WIFI RECONNECT
+
+  if (WiFi.status() != WL_CONNECTED &&
+      millis() - lastReconnectAttempt >= 10000UL) {
+
+    lastReconnectAttempt = millis();
+    WiFi.reconnect();
+  }
+
+  // REDRAW AFTER REMOTE SETTINGS
+
+  if (remoteConfigChanged) {
+
+    remoteConfigChanged = false;
+
+    if (pagina == 0) {
+      deseneazaPaginaVreme();
+    } else {
+      deseneazaPaginaAer();
+    }
+  }
+
+  // WEATHER UPDATE EVERY 15 MINUTES
+
+  if (WiFi.status() == WL_CONNECTED &&
+      millis() - ultimaActualizare >= 900000UL) {
+
+    ultimaActualizare = millis();
+
+    actualizeazaVreme();
+    actualizeazaAer();
+
+    if (pagina == 0 && dateMeteoOK) {
+      deseneazaPaginaVreme();
+    } else if (pagina == 1) {
+      deseneazaPaginaAer();
+    }
+  }
+
+  // PAGE CHANGE
+
+  if (millis() - ultimaPagina >= pageDuration) {
+
+    ultimaPagina = millis();
+
+    pagina = 1 - pagina;
+
+    if (pagina == 0) {
+      deseneazaPaginaVreme();
+    } else {
+      deseneazaPaginaAer();
+    }
+  }
+
+  // WEATHER ANIMATION
+
+  if (pagina == 0 &&
+      millis() - ultimaAnimatie >= animationInterval) {
+
+    ultimaAnimatie = millis();
+
+    cadru++;
+    pozitieNor = (pozitieNor + 2) % 35;
+
+    animatieVreme();
+  }
+
+  // CLOCK
+
+  if (millis() - ultimaOra >= 1000UL) {
+
+    ultimaOra = millis();
+
+    actualizeazaOraEcran();
+  }
+
+  delay(10);
+}

@@ -1,0 +1,13 @@
+﻿__pycache__/
+*.pyc
+build/
+*.spec
+.venv/
+venv/
+.env
+*.log
+dist/
+profiles/
+*.local.json
+.DS_Store
+Thumbs.db
